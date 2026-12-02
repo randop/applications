@@ -1,0 +1,16 @@
+[Unit]
+Description=native opsd daemon for devsecops
+After=syslog.target dbus.service network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/opsd --interval 3
+Restart=on-failure
+RestartSec=1
+# Raw ICMP fallback needs CAP_NET_RAW; /etc/ufw/ufw.conf is root-readable.
+# The daemon serves ProbeStatus over an abstract Unix socket (@opsd);
+# it writes no status file.
+User=root
+
+[Install]
+WantedBy=multi-user.target

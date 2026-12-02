@@ -4,6 +4,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -21,6 +23,10 @@ struct Metrics {
 };
 
 /// Background sampler. Start once, stop on destruction (or explicit stop()).
+///
+/// The published Metrics are handed off through a seqlock, so get() is a
+/// wait-free, lock-free read that never contends with the sampling thread or
+/// costs a mutex acquisition on the render path.
 class BackgroundMonitor {
 public:
   explicit BackgroundMonitor(
@@ -41,22 +47,49 @@ public:
 
   void stop() noexcept {
     if (running_.exchange(false)) {
+      {
+        std::lock_guard lock(wake_mutex_);
+      }
+      wake_cv_.notify_all();
       if (worker_.joinable()) {
         worker_.join();
       }
     }
   }
 
-  /// Thread-safe copy of the most recent metrics.
-  [[nodiscard]] Metrics get() const {
-    std::lock_guard lock(mutex_);
+  /// Wait-free, lock-free copy of the most recent metrics.
+  [[nodiscard]] Metrics get() const noexcept {
+    for (int attempt = 0; attempt < 64; ++attempt) {
+      const auto s1 = seq_.load(std::memory_order_acquire);
+      Metrics result = latest_;
+      const auto s2 = seq_.load(std::memory_order_acquire);
+      if (s1 == s2) {
+        return result;
+      }
+    }
     return latest_;
   }
 
 private:
+  void publish(const Metrics &m) noexcept {
+    auto s = seq_.load(std::memory_order_relaxed);
+    seq_.store(s + 1, std::memory_order_release); // odd = writing
+    latest_ = m;
+    seq_.store(s + 2, std::memory_order_release); // even = done
+  }
+
   void run() {
     while (running_.load(std::memory_order_relaxed)) {
-      std::this_thread::sleep_for(interval_);
+      // Interruptible sleep so stop() returns immediately.
+      {
+        std::unique_lock lock(wake_mutex_);
+        wake_cv_.wait_for(lock, interval_, [this] {
+          return !running_.load(std::memory_order_relaxed);
+        });
+      }
+      if (!running_.load(std::memory_order_relaxed)) {
+        break;
+      }
 
       Metrics m;
       m.timestamp = std::chrono::steady_clock::now();
@@ -79,19 +112,18 @@ private:
       // Temperature
       m.temp_celsius = mon_.cpu_temperature_celsius();
 
-      {
-        std::lock_guard lock(mutex_);
-        latest_ = m;
-      }
+      publish(m);
     }
   }
 
   Monitor mon_;
   CpuSnapshot prev_{};
-  Metrics latest_{};
-  mutable std::mutex mutex_;
+  mutable std::atomic<std::uint64_t> seq_{0};
+  mutable Metrics latest_{};
   std::chrono::milliseconds interval_;
   std::atomic<bool> running_{true};
+  std::mutex wake_mutex_;
+  std::condition_variable wake_cv_;
   std::thread worker_;
 };
 

@@ -48,6 +48,10 @@ spdlog_dep = dependency(
   ],
 )
 
+libsystemd_dep = dependency('libsystemd')
+
+liburing_dep = dependency('liburing')
+
 # Configuration
 conf = configuration_data()
 conf.set('PROJECT_NAME', meson.project_name())
@@ -68,7 +72,13 @@ config_h = configure_file(
 # Source files
 sources = files(
     'src/main.cpp',
-    'src/sysmon.cpp'
+    'src/sysmon.cpp',
+    'src/opsd_client.cpp'
+)
+
+opsd_sources = files(
+    'src/opsd_main.cpp',
+    'src/opsd_service.cpp'
 )
 
 # Executable
@@ -82,11 +92,31 @@ executable('devsecops',
       xrandr_dep,
       xcursor_dep,
       spdlog_dep,
+      liburing_dep,
     ],
     install: true,
     include_directories: [
       include_directories('include'),
       raygui_inc,
+    ],
+    cpp_args: [
+      '-Wall',
+      '-Wextra',
+    ]
+)
+
+# Root opsd daemon.  Runs as a systemd service and serves ProbeStatus over an
+# abstract Unix socket.
+executable('opsd',
+    opsd_sources,
+    dependencies: [
+      libsystemd_dep,
+      spdlog_dep,
+      liburing_dep,
+    ],
+    install: true,
+    include_directories: [
+      include_directories('include'),
     ],
     cpp_args: [
       '-Wall',

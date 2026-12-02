@@ -88,7 +88,8 @@ compile_commands.json
 # Subprojects
 subprojects/*/
 !subprojects/*.wrap
-!subprojects/raygui/meson.build
+!subprojects/packagefiles/
+!subprojects/packagefiles/raygui/
 
 # Object files / binaries
 *.o
@@ -106,6 +107,3 @@ builddir/
 build/
 _build/
 *.build/
-
-# meson
-subprojects/.wraplock
