@@ -11,6 +11,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 
@@ -25,7 +26,7 @@ namespace {
       summary.push_back(' ');
     }
     summary += opsd::kProbeLabels[index];
-    summary.push_back('=');
+    summary += '=';
     summary += opsd::to_string(status[index]);
   }
   return summary;
@@ -65,11 +66,6 @@ int main() {
   Vector2 dpiScale = GetWindowScaleDPI();
   float uiScale = dpiScale.x;
 
-  GuiSetFont(font);
-  GuiSetStyle(DEFAULT, TEXT_SIZE, (int)(16 * uiScale));
-  GuiSetStyle(DEFAULT, TEXT_PADDING, 12);
-  GuiSetStyle(DEFAULT, TEXT_COLOR_NORMAL, ColorToInt(BLACK));
-
   const int current_monitor = GetCurrentMonitor();
   const int screenWidth = static_cast<int>(GetMonitorWidth(current_monitor));
   const int screenHeight = static_cast<int>(GetMonitorHeight(current_monitor));
@@ -95,6 +91,8 @@ int main() {
   constexpr int rectSpacing = 15;
   constexpr int rectStartX = 10;
   constexpr int rectStartY = 70;
+  constexpr int logStartX = rectWidth + rectStartX + 20;
+  constexpr float logStartY = 50.0f;
 
   sysmon::BackgroundMonitor bg{3000ms};
 
@@ -111,10 +109,12 @@ int main() {
   std::uint64_t last_timestamp_ns = 0;
   auto last_frame_at = std::chrono::steady_clock::now();
   bool probe_stalled = false;
+  opsd::Client::LogSnapshot log_snapshot;
 
   while (!WindowShouldClose()) {
     svcClient.update();
     const auto svcStatus = svcClient.latest();
+    svcClient.log_snapshot(log_snapshot);
     const auto now = std::chrono::steady_clock::now();
 
     const bool now_connected = svcClient.connected();
@@ -198,6 +198,36 @@ int main() {
                  {(float)rect.x + (float)rectWidth - 55, (float)rect.y + 10},
                  30, 1, statusText);
     }
+
+    const float log_font_size = 16.0f * uiScale;
+    const float log_line_height = 22.0f * uiScale;
+    const float log_panel_height =
+        static_cast<float>(screenHeight - 15 - static_cast<int>(logStartY));
+
+    const int max_log_lines =
+        std::max(1, static_cast<int>(log_panel_height / log_line_height));
+
+    DrawLine(logStartX - 10, 45, logStartX - 10, screenHeight - 15, LIGHTGRAY);
+
+    // Keep the journal pane within the live window bounds, with a 15px bottom
+    // margin. The extra 5px above the text preserves the original top padding.
+    BeginScissorMode(logStartX, static_cast<int>(logStartY) - 5,
+                     screenWidth - logStartX - 10,
+                     static_cast<int>(log_panel_height));
+    if (log_snapshot.count == 0) {
+      DrawTextEx(font, "(waiting for journal entries)",
+                 {(float)logStartX, logStartY}, log_font_size, 1, GRAY);
+    } else {
+      const std::size_t visible =
+          std::min(log_snapshot.count, static_cast<std::size_t>(max_log_lines));
+      const std::size_t first = log_snapshot.count - visible;
+      for (std::size_t line = 0; line < visible; ++line) {
+        DrawTextEx(font, log_snapshot.lines[first + line].text.data(),
+                   {(float)logStartX, logStartY + line * log_line_height},
+                   log_font_size, 1, BLACK);
+      }
+    }
+    EndScissorMode();
 
     DrawFPS(screenWidth - 90, 10);
     EndDrawing();

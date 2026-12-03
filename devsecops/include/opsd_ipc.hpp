@@ -1,8 +1,13 @@
 #pragma once
 
+#include "opsd_service.hpp"
+
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <string_view>
+#include <type_traits>
 
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -13,6 +18,62 @@ namespace opsd {
 /// byte live in the kernel's abstract namespace, so there is no socket file to
 /// read, clean up, or expose to the kiosk user.
 inline constexpr std::string_view kProbeSocketName{"opsd"};
+
+/// Maximum journal line length carried by one LogPayload, including the
+/// terminating NUL byte.
+inline constexpr std::size_t kLogLineCapacity = 240;
+
+/// Every datagram on the socket starts with this header.  SOCK_SEQPACKET keeps
+/// message boundaries, so the receiver can validate the declared length before
+/// interpreting the payload.
+enum class MessageType : std::uint32_t {
+  Status = 1,
+  Log = 2,
+};
+
+struct MessageHeader {
+  MessageType type{MessageType::Status};
+  std::uint32_t length{0};
+};
+
+struct LogPayload {
+  std::uint64_t sequence{0};
+  std::array<char, kLogLineCapacity> text{};
+};
+
+inline constexpr std::size_t kMaxMessagePayload = sizeof(ProbeStatus) >
+                                                          sizeof(LogPayload)
+                                                      ? sizeof(ProbeStatus)
+                                                      : sizeof(LogPayload);
+
+/// Generic wire message.  Payload bytes are interpreted according to
+/// MessageHeader::type and MessageHeader::length.
+struct alignas(8) Message {
+  MessageHeader header{};
+  std::array<std::byte, kMaxMessagePayload> payload{};
+};
+
+static_assert(std::is_trivially_copyable_v<Message>);
+
+[[nodiscard]] inline std::size_t message_size(const Message &message) noexcept {
+  return sizeof(MessageHeader) + message.header.length;
+}
+
+[[nodiscard]] inline Message
+make_status_message(const ProbeStatus &status) noexcept {
+  Message message{};
+  message.header = {MessageType::Status,
+                    static_cast<std::uint32_t>(sizeof(status))};
+  std::memcpy(message.payload.data(), &status, sizeof(status));
+  return message;
+}
+
+[[nodiscard]] inline Message make_log_message(const LogPayload &log) noexcept {
+  Message message{};
+  message.header = {MessageType::Log, static_cast<std::uint32_t>(sizeof(log))};
+  std::memcpy(message.payload.data(), &log, sizeof(log));
+  return message;
+}
 
 /// Fill @p address with the daemon's abstract address.
 ///

@@ -1,4 +1,5 @@
 #include "config.h"
+#include "journal_reader.hpp"
 #include "opsd_ipc.hpp"
 #include "opsd_service.hpp"
 
@@ -28,6 +29,11 @@ namespace {
 using opsd::kProbeCount;
 using opsd::kProbeLabels;
 using opsd::kProbeSocketName;
+using opsd::LogPayload;
+using opsd::make_log_message;
+using opsd::make_status_message;
+using opsd::Message;
+using opsd::message_size;
 using opsd::probe_socket_address;
 using opsd::ProbeStatus;
 using opsd::to_string;
@@ -69,8 +75,8 @@ void print_usage(std::FILE *stream) {
       "Usage: %s [OPTIONS]\n"
       "\n"
       "Native Linux service prober for the devsecops dashboard.\n"
-      "The daemon serves ProbeStatus frames over an abstract Unix socket;\n"
-      "it does not write a status file.\n"
+      "The daemon serves probe status frames and followed journal lines over\n"
+      "an abstract Unix socket; it does not write a status file.\n"
       "\n"
       "Options:\n"
       "  -i, --interval SECONDS   Probe interval in seconds (default: 3)\n"
@@ -192,11 +198,12 @@ void print_usage(std::FILE *stream) {
   return ParseOutcome::Run;
 }
 
-[[nodiscard]] bool send_status(int fd, const ProbeStatus &status) {
+[[nodiscard]] bool send_message(int fd, const Message &message) {
+  const auto expected = static_cast<ssize_t>(message_size(message));
   for (;;) {
-    const auto sent =
-        ::send(fd, &status, sizeof(status), MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (sent == static_cast<ssize_t>(sizeof(status))) {
+    const auto sent = ::send(fd, &message, static_cast<size_t>(expected),
+                             MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent == expected) {
       return true;
     }
     if (sent < 0 && errno == EINTR) {
@@ -207,16 +214,21 @@ void print_usage(std::FILE *stream) {
 }
 
 /// io_uring-backed probe server.  Accepts dashboard connections and broadcasts
-/// ProbeStatus frames to all connected clients using async I/O operations.
+/// probe status frames plus followed journal lines to every client.
 class Server {
 public:
-  Server() = default;
+  struct Connection {
+    int fd{-1};
+    std::uint64_t log_cutoff{0};
+  };
+
+  explicit Server(opsd::JournalReader *journal) : journal_(journal) {}
   ~Server() {
     if (ring_initialized_) {
       io_uring_queue_exit(&ring_);
     }
-    for (const int fd : clients_) {
-      ::close(fd);
+    for (const auto &client : clients_) {
+      ::close(client.fd);
     }
     if (listen_fd_ >= 0) {
       ::close(listen_fd_);
@@ -302,16 +314,20 @@ public:
       return;
     }
 
+    const Message message = make_status_message(status);
+    const auto bytes = message_size(message);
+
     unsigned pending = 0;
-    for (const int fd : clients_) {
+    for (const auto &client : clients_) {
       auto *sqe = io_uring_get_sqe(&ring_);
       if (sqe == nullptr) {
         spdlog::warn("no io_uring SQE available for send");
         break;
       }
-      io_uring_prep_send(sqe, fd, &status, sizeof(status),
+      io_uring_prep_send(sqe, client.fd, &message, bytes,
                          MSG_NOSIGNAL | MSG_DONTWAIT);
-      io_uring_sqe_set_data64(sqe, kSendTag | static_cast<std::uint64_t>(fd));
+      io_uring_sqe_set_data64(sqe,
+                              kSendTag | static_cast<std::uint64_t>(client.fd));
       ++pending;
     }
     if (pending == 0) {
@@ -359,8 +375,42 @@ public:
     }
   }
 
+  /// Send one followed journal line to every client that is not already covered
+  /// by its initial backlog.  Journal lines are best effort: a slow client
+  /// skips a line instead of stalling the probe loop.
+  void broadcast_log(const LogPayload &record) {
+    if (clients_.empty()) {
+      return;
+    }
+
+    const Message message = make_log_message(record);
+    for (auto it = clients_.begin(); it != clients_.end();) {
+      if (record.sequence < it->log_cutoff) {
+        ++it;
+        continue;
+      }
+
+      if (send_message(it->fd, message)) {
+        ++it;
+        continue;
+      }
+
+      const int error = errno;
+      if (error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS) {
+        SPDLOG_DEBUG("dropping journal line for slow client fd={}", it->fd);
+        ++it;
+        continue;
+      }
+
+      SPDLOG_DEBUG("journal send to fd={} failed: {}", it->fd,
+                   errno_text(error));
+      ::close(it->fd);
+      it = clients_.erase(it);
+    }
+  }
+
   [[nodiscard]] int listen_fd() const noexcept { return listen_fd_; }
-  [[nodiscard]] const std::vector<int> &clients() const noexcept {
+  [[nodiscard]] const std::vector<Connection> &clients() const noexcept {
     return clients_;
   }
 
@@ -410,14 +460,30 @@ private:
       if (fd != -ECANCELED) {
         SPDLOG_DEBUG("accept failed: {}", errno_text(-fd));
       }
-    } else if (send_status(fd, status)) {
-      clients_.push_back(fd);
-      SPDLOG_DEBUG("dashboard connected (fd={}, clients={})", fd,
-                   clients_.size());
     } else {
-      SPDLOG_DEBUG("cannot send initial status to fd={}: {}", fd,
-                   errno_text(errno));
-      ::close(fd);
+      bool ready = send_message(fd, make_status_message(status));
+      std::uint64_t cutoff = 0;
+
+      if (ready && journal_ != nullptr) {
+        auto backlog = journal_->backlog(opsd::JournalReader::kRecentCapacity);
+        cutoff = backlog.cutoff;
+        for (const auto &record : backlog.lines) {
+          if (!send_message(fd, make_log_message(record))) {
+            ready = false;
+            break;
+          }
+        }
+      }
+
+      if (ready) {
+        clients_.push_back(Connection{fd, cutoff});
+        SPDLOG_DEBUG("dashboard connected (fd={}, clients={})", fd,
+                     clients_.size());
+      } else {
+        SPDLOG_DEBUG("cannot send initial dashboard frames to fd={}: {}", fd,
+                     errno_text(errno));
+        ::close(fd);
+      }
     }
 
     if (!arm_accept()) {
@@ -428,7 +494,9 @@ private:
   void handle_send(struct io_uring_cqe *cqe) {
     const std::uint64_t user_data = io_uring_cqe_get_data64(cqe);
     const int fd = static_cast<int>(user_data & ~(kAcceptTag | kSendTag));
-    if (cqe->res != static_cast<ssize_t>(sizeof(ProbeStatus))) {
+    constexpr auto kStatusBytes =
+        static_cast<ssize_t>(sizeof(opsd::MessageHeader) + sizeof(ProbeStatus));
+    if (cqe->res != kStatusBytes) {
       if (cqe->res < 0) {
         SPDLOG_DEBUG("send to fd={} failed: {}", fd,
                      errno_text(static_cast<int>(-cqe->res)));
@@ -440,7 +508,9 @@ private:
   }
 
   void drop_client(int fd) {
-    const auto found = std::find(clients_.begin(), clients_.end(), fd);
+    const auto found = std::find_if(
+        clients_.begin(), clients_.end(),
+        [fd](const Connection &client) { return client.fd == fd; });
     if (found != clients_.end()) {
       ::close(fd);
       clients_.erase(found);
@@ -453,7 +523,8 @@ private:
   int listen_fd_{-1};
   bool ring_initialized_{false};
   bool accept_pending_{false};
-  std::vector<int> clients_;
+  opsd::JournalReader *journal_{nullptr};
+  std::vector<Connection> clients_;
 };
 
 void print_status(const ProbeStatus &status) {
@@ -507,8 +578,12 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  Server server;
+  opsd::JournalReader journal;
+  journal.start();
+
+  Server server(&journal);
   if (!server.start()) {
+    journal.stop();
     return 1;
   }
 
@@ -517,6 +592,10 @@ int main(int argc, char **argv) {
   auto next_probe = std::chrono::steady_clock::now();
 
   while (g_running != 0) {
+    for (const auto &record : journal.take_pending(32)) {
+      server.broadcast_log(record);
+    }
+
     const auto now = std::chrono::steady_clock::now();
 
     if (now >= next_probe) {
@@ -538,5 +617,6 @@ int main(int argc, char **argv) {
     server.process_events(status, timeout);
   }
 
+  journal.stop();
   return 0;
 }

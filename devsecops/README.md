@@ -4,10 +4,10 @@ Router security and operations monitoring service.
 
 ## Components
 
-- `devsecops` — raylib kiosk dashboard. Renders system metrics and service status from the probe daemon.
-- `opsd` — native probe daemon. Every three seconds it publishes service status over an abstract Unix socket so the dashboard reads without partial frames.
+- `devsecops` — raylib kiosk dashboard. Renders system metrics, service status, and the journal log pane.
+- `opsd` — native probe daemon. Every three seconds it publishes service status over an abstract Unix socket so the dashboard reads without partial frames. It follows the systemd journal and streams log lines, and also follows `dmesg -w` to stream kernel boot messages, all over the same socket.
 
-The opsd daemon replaces the former `svc-tail.sh` shell script and uses Linux APIs directly:
+The opsd daemon replaces the former `svc-tail.sh` and `journald-tail.sh` shell scripts and uses Linux APIs directly:
 
 | Probe | Native backend |
 | --- | --- |
@@ -16,6 +16,8 @@ The opsd daemon replaces the former `svc-tail.sh` shell script and uses Linux AP
 | systemd services | `org.freedesktop.systemd1.Manager.ListUnits` over sd-bus |
 | `NETWORK(6)` | NetworkManager unit state plus rtnetlink operstate of `bond0` |
 | `FIREWALL(10)` | UFW's enabled state in `/etc/ufw/ufw.conf` |
+| journal logs | sd-journal follow, multiplexed over the same abstract socket |
+| dmesg | `dmesg -w` child process with output piped and multiplexed over the same socket |
 
 ## Build
 

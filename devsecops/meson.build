@@ -83,7 +83,8 @@ sources = files(
 
 opsd_sources = files(
     'src/opsd_main.cpp',
-    'src/opsd_service.cpp'
+    'src/opsd_service.cpp',
+    'src/journal_reader.cpp'
 )
 
 # Executable

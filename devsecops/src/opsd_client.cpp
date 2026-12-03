@@ -14,6 +14,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -91,6 +92,87 @@ void Client::publish(const ProbeStatus &status) noexcept {
   seq_.store(s + 2, std::memory_order_release); // even = done
 }
 
+void Client::log_snapshot(LogSnapshot &snapshot) const {
+  std::lock_guard<std::mutex> lock(log_mutex_);
+  snapshot.count = log_count_;
+  const std::size_t start =
+      (log_head_ + kLogHistory - log_count_) % kLogHistory;
+  for (std::size_t index = 0; index < log_count_; ++index) {
+    snapshot.lines[index] = log_lines_[(start + index) % kLogHistory];
+  }
+}
+
+void Client::publish_log(const LogPayload &log) noexcept {
+  std::lock_guard<std::mutex> lock(log_mutex_);
+
+  if (log_count_ != 0 && log.sequence <= last_log_sequence_) {
+    return; // Duplicate or out-of-order line.
+  }
+
+  log_lines_[log_head_].text = log.text;
+  log_lines_[log_head_].text[kLogLineCapacity - 1] = '\0';
+  log_head_ = (log_head_ + 1) % kLogHistory;
+  if (log_count_ < kLogHistory) {
+    ++log_count_;
+  }
+  last_log_sequence_ = log.sequence;
+}
+
+void Client::reset_logs() noexcept {
+  std::lock_guard<std::mutex> lock(log_mutex_);
+  log_head_ = 0;
+  log_count_ = 0;
+  last_log_sequence_ = 0;
+}
+
+void Client::handle_message(const Message &message, ssize_t received) {
+  if (received < static_cast<ssize_t>(sizeof(MessageHeader))) {
+    SPDLOG_WARN("short message header: {} bytes", received);
+    return;
+  }
+
+  const auto length = static_cast<std::size_t>(received);
+  if (message.header.length > sizeof(message.payload) ||
+      length != sizeof(MessageHeader) + message.header.length) {
+    SPDLOG_WARN("malformed message: type={} length={} received={}",
+                static_cast<std::uint32_t>(message.header.type),
+                message.header.length, received);
+    return;
+  }
+
+  switch (message.header.type) {
+  case MessageType::Status: {
+    if (message.header.length != sizeof(ProbeStatus)) {
+      SPDLOG_WARN("invalid status payload length: {}", message.header.length);
+      return;
+    }
+    ProbeStatus status;
+    std::memcpy(&status, message.payload.data(), sizeof(status));
+    SPDLOG_DEBUG("received ProbeStatus seq={} timestamp_ns={}", status.sequence,
+                 status.timestamp_ns);
+    publish(status);
+    break;
+  }
+  case MessageType::Log: {
+    if (message.header.length != sizeof(LogPayload)) {
+      SPDLOG_WARN("invalid log payload length: {}", message.header.length);
+      return;
+    }
+    LogPayload log;
+    std::memcpy(&log, message.payload.data(), sizeof(log));
+    log.text[kLogLineCapacity - 1] = '\0';
+    SPDLOG_DEBUG("received journal line seq={} {}", log.sequence,
+                 log.text.data());
+    publish_log(log);
+    break;
+  }
+  default:
+    SPDLOG_DEBUG("unknown message type {}",
+                 static_cast<std::uint32_t>(message.header.type));
+    break;
+  }
+}
+
 void Client::run() {
   SPDLOG_DEBUG("opsd client thread running");
 
@@ -162,6 +244,7 @@ bool Client::run_uring() {
     }
 
     failures = 0;
+    reset_logs();
     connected_.store(true, std::memory_order_relaxed);
     SPDLOG_INFO("connected to opsd @{} (fd={})", kProbeSocketName, fd);
 
@@ -239,13 +322,6 @@ bool Client::receive_frames(int fd) {
       io_uring_cqe_seen(&ring_, cqe);
       timeouts = 0;
 
-      if (received == static_cast<ssize_t>(sizeof(incoming_))) {
-        SPDLOG_DEBUG("received ProbeStatus seq={} timestamp_ns={}",
-                     incoming_.sequence, incoming_.timestamp_ns);
-        publish(incoming_);
-        break; // Submit the next recv.
-      }
-
       if (received == 0) {
         SPDLOG_DEBUG("opsd closed the connection");
         return true;
@@ -266,9 +342,8 @@ bool Client::receive_frames(int fd) {
         return true;
       }
 
-      SPDLOG_WARN("short status frame: {} of {} bytes", received,
-                  sizeof(incoming_));
-      break; // Resubmit the recv.
+      handle_message(incoming_, received);
+      break; // Submit the next recv.
     }
   }
 
@@ -296,6 +371,7 @@ void Client::fallback_poll() {
         if (fd >= 0) {
           if (connect(fd, reinterpret_cast<const sockaddr *>(&address),
                       addr_len) == 0) {
+            reset_logs();
             connected_.store(true, std::memory_order_relaxed);
             SPDLOG_DEBUG("poll fallback connected to @{}", kProbeSocketName);
             retry_at = now;
@@ -346,7 +422,7 @@ void Client::fallback_poll() {
     }
 
     for (;;) {
-      ProbeStatus incoming{};
+      Message incoming{};
       const auto n = ::recv(fd, &incoming, sizeof(incoming), 0);
       if (n < 0) {
         if (errno == EINTR) {
@@ -370,11 +446,7 @@ void Client::fallback_poll() {
         retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         break;
       }
-      if (n == static_cast<ssize_t>(sizeof(incoming))) {
-        SPDLOG_DEBUG("poll fallback received ProbeStatus seq={}",
-                     incoming.sequence);
-        publish(incoming);
-      }
+      handle_message(incoming, n);
     }
   }
 
