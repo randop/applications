@@ -1,211 +1,53 @@
-#include "raylib.h"
+#include "config.h"
 
+#include "raylib.h"
 #define RAYGUI_IMPLEMENTATION
 #include "raygui.h"
 
 #include "background_monitor.hpp"
-#include "config.h"
 #include "hack_font.h"
+#include "opsd_client.hpp"
+#include "opsd_service.hpp"
 
-#include <array>
-#include <atomic>
+#include <spdlog/spdlog.h>
+
 #include <chrono>
-#include <coroutine>
-#include <cstring>
-#include <fstream>
-#include <mutex>
 #include <string>
-#include <thread>
 
 using namespace std;
 
-// ---------- minimal generator coroutine type ----------
-template <typename T> struct Generator {
-  struct promise_type {
-    T current_value;
-    Generator get_return_object() {
-      return Generator{
-          std::coroutine_handle<promise_type>::from_promise(*this)};
+namespace {
+
+[[maybe_unused]] std::string status_summary(const opsd::ProbeStatus &status) {
+  std::string summary;
+  for (std::size_t index = 0; index < opsd::kProbeCount; ++index) {
+    if (!summary.empty()) {
+      summary.push_back(' ');
     }
-    std::suspend_always initial_suspend() { return {}; }
-    std::suspend_always final_suspend() noexcept { return {}; }
-    std::suspend_always yield_value(T value) {
-      current_value = std::move(value);
-      return {};
-    }
-    void return_void() {}
-    void unhandled_exception() { std::terminate(); }
-  };
-
-  std::coroutine_handle<promise_type> handle;
-
-  explicit Generator(std::coroutine_handle<promise_type> h) : handle(h) {}
-  Generator(const Generator &) = delete;
-  Generator(Generator &&other) noexcept : handle(other.handle) {
-    other.handle = nullptr;
+    summary += opsd::kProbeLabels[index];
+    summary.push_back('=');
+    summary += opsd::to_string(status[index]);
   }
-  ~Generator() {
-    if (handle) {
-      handle.destroy();
-    }
-  }
-
-  bool next() {
-    if (!handle || handle.done()) {
-      return false;
-    }
-    handle.resume();
-    return !handle.done();
-  }
-
-  T &value() { return handle.promise().current_value; }
-};
-
-// ---------- thread-safe circular buffer ----------
-template <typename T, size_t N> class CircularBuffer {
-public:
-  void push(T value) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    buffer_[head_] = std::move(value);
-    head_ = (head_ + 1) % N;
-    if (count_ < N) {
-      ++count_;
-    }
-  }
-
-  std::array<T, N> snapshot() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::array<T, N> out{};
-    for (size_t i = 0; i < count_; ++i) {
-      size_t idx = (head_ + N - count_ + i) % N;
-      out[i] = buffer_[idx];
-    }
-    return out;
-  }
-
-  size_t count() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return count_;
-  }
-
-private:
-  std::array<T, N> buffer_{};
-  size_t head_ = 0;
-  size_t count_ = 0;
-  std::mutex mutex_;
-};
-
-constexpr size_t BUFFER_SIZE = 20;
-using LineBuffer = CircularBuffer<std::string, BUFFER_SIZE>;
-
-// a service entry parsed from a "name,status" csv line
-struct ServiceEntry {
-  char name[15];
-  char status[10];
-};
-
-constexpr size_t SVC_BUFFER_SIZE = 10;
-using SvcBuffer = CircularBuffer<ServiceEntry, SVC_BUFFER_SIZE>;
-
-// parses a "name,status" line into a ServiceEntry, truncating to fit the fields
-ServiceEntry ParseServiceLine(const std::string &line) {
-  ServiceEntry entry{};
-  size_t comma = line.find(',');
-  std::string namePart =
-      (comma != std::string::npos) ? line.substr(0, comma) : line;
-  std::string statusPart =
-      (comma != std::string::npos) ? line.substr(comma + 1) : "";
-
-  std::strncpy(entry.name, namePart.c_str(), sizeof(entry.name) - 1);
-  entry.name[sizeof(entry.name) - 1] = '\0';
-
-  std::strncpy(entry.status, statusPart.c_str(), sizeof(entry.status) - 1);
-  entry.status[sizeof(entry.status) - 1] = '\0';
-
-  return entry;
+  return summary;
 }
 
-// coroutine that yields the current contents of the buffer, oldest first
-Generator<std::string> DisplayBufferLines(LineBuffer &buffer) {
-  auto snap = buffer.snapshot();
-  size_t n = buffer.count();
-  for (size_t i = 0; i < n; ++i) {
-    co_yield snap[i];
-  }
-}
-
-// background thread: tails a file, splits on '\n', pushes each parsed line into
-// the buffer
-template <typename T, size_t N, typename ParseFn>
-void TailFileGeneric(const std::string &path, const int interval,
-                     const bool eof, CircularBuffer<T, N> &buffer,
-                     std::atomic<bool> &running, ParseFn parse) {
-  std::ifstream file(path);
-  if (!file.is_open()) {
-    file.open(path);
-  }
-
-  if (eof) {
-    file.seekg(0, std::ios::end); // only tail new lines from here on
-  }
-
-  std::string leftover;
-  while (running.load()) {
-    if (eof) {
-      file.clear();             // clear eof/fail flags
-      file.seekg(file.tellg()); // force a resync so the next read
-                                // actually re-polls the file instead
-                                // of trusting the stale eof state
-
-      char ch;
-      while (file.get(ch)) {
-        if (ch == '\n') {
-          buffer.push(parse(leftover));
-          leftover.clear();
-        } else {
-          leftover += ch;
-        }
-      }
-
-    } else {
-      std::ifstream sfile(path);
-
-      char ch;
-      while (sfile.get(ch)) {
-        if (ch == '\n') {
-          buffer.push(parse(leftover));
-          leftover.clear();
-        } else {
-          leftover += ch;
-        }
-      }
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(interval));
-  }
-}
-
-void TailFile(const std::string &path, LineBuffer &buffer,
-              std::atomic<bool> &running) {
-  TailFileGeneric(path, 500, true, buffer, running,
-                  [](const std::string &line) { return line; });
-}
-
-void TailSvcFile(const std::string &path, SvcBuffer &buffer,
-                 std::atomic<bool> &running) {
-  TailFileGeneric(path, 5000, false, buffer, running, ParseServiceLine);
-}
+} // namespace
 
 /**
  * main entry point
  **/
 
 int main() {
+  spdlog::set_level(SPDLOG_DEFAULT_LEVEL);
+  spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] [gui] %v");
+  SPDLOG_INFO("devsecops {} starting", PROJECT_VERSION);
+
   using namespace std::chrono_literals;
 
   SetConfigFlags(FLAG_WINDOW_UNDECORATED | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT |
                  FLAG_WINDOW_HIGHDPI);
   InitWindow(800, 600, PROJECT_DESCRIPTION);
-  SetTargetFPS(60);
+  SetTargetFPS(30);
 
   constexpr int kFontBaseSize = 96;
   constexpr int kFontGlyphCount = 224;
@@ -238,13 +80,15 @@ int main() {
   SetWindowPosition(0, 0);
   SetWindowSize(screenWidth, screenHeight);
 
-  LineBuffer lineBuffer;
-  SvcBuffer svcBuffer;
-  std::atomic<bool> running{true};
-  std::thread tailThread(TailFile, "/tmp/log.txt", std::ref(lineBuffer),
-                         std::ref(running));
-  std::thread svcTailThread(TailSvcFile, "/tmp/svc.txt", std::ref(svcBuffer),
-                            std::ref(running));
+  SPDLOG_DEBUG("display {}x{} dpi_scale={:.2f}", screenWidth, screenHeight,
+               uiScale);
+
+  opsd::Client svcClient;
+  SPDLOG_DEBUG("probe client created (connected={})", svcClient.connected());
+
+  // How long the GUI waits for a new status frame before showing ERR.
+  // Adjust this variable to change the stall timeout.
+  constexpr auto probe_stale_timeout = std::chrono::seconds{10};
 
   constexpr int rectWidth = 200;
   constexpr int rectHeight = 50;
@@ -254,19 +98,68 @@ int main() {
 
   sysmon::BackgroundMonitor bg{3000ms};
 
+  // Cache: only reformat hw_mon_value when cpu/mem/temp actually change.
   string hw_mon_value{};
+  double last_cpu = -1.0;
+  double last_mem = -1.0;
+  double last_temp = -273.15;
 
   Color hwColor = BLUE;
 
+  bool last_connected = false;
+  std::uint64_t last_sequence = 0;
+  std::uint64_t last_timestamp_ns = 0;
+  auto last_frame_at = std::chrono::steady_clock::now();
+  bool probe_stalled = false;
+
   while (!WindowShouldClose()) {
-    auto svcSnapshot = svcBuffer.snapshot();
-    size_t rectCount = svcBuffer.count();
+    svcClient.update();
+    const auto svcStatus = svcClient.latest();
+    const auto now = std::chrono::steady_clock::now();
+
+    const bool now_connected = svcClient.connected();
+    if (now_connected != last_connected) {
+      SPDLOG_INFO("opsd connection {}", now_connected ? "established" : "lost");
+      last_connected = now_connected;
+    }
+    if (svcStatus.sequence != last_sequence ||
+        svcStatus.timestamp_ns != last_timestamp_ns) {
+      SPDLOG_DEBUG("status frame seq={} ts={} {}", svcStatus.sequence,
+                   svcStatus.timestamp_ns, status_summary(svcStatus));
+      last_sequence = svcStatus.sequence;
+      last_timestamp_ns = svcStatus.timestamp_ns;
+      last_frame_at = now;
+    }
+
+    const bool now_stalled = now - last_frame_at >= probe_stale_timeout;
+    if (now_stalled != probe_stalled) {
+      if (now_stalled) {
+        const auto stalled_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now -
+                                                                  last_frame_at)
+                .count();
+        SPDLOG_WARN("no probe status for {} ms; showing ERR", stalled_ms);
+      } else {
+        SPDLOG_INFO("probe status resumed");
+      }
+      probe_stalled = now_stalled;
+    }
 
     auto hw_mon = bg.get();
-    hw_mon_value = format(
-        "{} cpu={:.1f}% ({}) mem={:.1f}%\n", header, hw_mon.cpu_percent,
-        hw_mon.temp_celsius ? format("{:.1f}°C", *hw_mon.temp_celsius) : "n/a",
-        hw_mon.mem_percent);
+    const bool hw_changed =
+        (hw_mon.cpu_percent != last_cpu) || (hw_mon.mem_percent != last_mem) ||
+        (!hw_mon.temp_celsius && last_temp != -273.15) ||
+        (hw_mon.temp_celsius && *hw_mon.temp_celsius != last_temp);
+    if (hw_changed) {
+      last_cpu = hw_mon.cpu_percent;
+      last_mem = hw_mon.mem_percent;
+      last_temp = hw_mon.temp_celsius.value_or(-273.15);
+      hw_mon_value = format(
+          "{} cpu={:.1f}% ({}) mem={:.1f}%\n", header, hw_mon.cpu_percent,
+          hw_mon.temp_celsius ? format("{:.1f}°C", *hw_mon.temp_celsius)
+                              : "n/a",
+          hw_mon.mem_percent);
+    }
 
     const bool high_cpu = hw_mon.cpu_percent >= 50.0;
     const bool high_temp = hw_mon.temp_celsius && *hw_mon.temp_celsius >= 50.0;
@@ -283,43 +176,34 @@ int main() {
 
     DrawTextEx(font, hw_mon_value.c_str(), {5.0f, 10.0f}, 27, 1, hwColor);
 
-    for (size_t i = 0; i < rectCount; ++i) {
-      if (strcmp(svcSnapshot[i].name, "NULL") == 0) {
-        continue;
-      }
+    for (size_t i = 0; i < opsd::kProbeCount; ++i) {
       Rectangle rect = {(float)rectStartX,
                         (float)rectStartY + i * (rectHeight + rectSpacing),
                         (float)rectWidth, (float)rectHeight};
 
       Color statusBg = GREEN;
       Color statusText = WHITE;
-      if (strcmp(svcSnapshot[i].status, "BAD") == 0) {
+      if (probe_stalled) {
+        statusBg = RED;
+      } else if (svcStatus[i] == opsd::Status::Bad) {
         statusBg = YELLOW;
         statusText = RED;
       }
       DrawRectangleRec(rect, statusBg);
       DrawRectangleLinesEx(rect, 2, BLACK);
-      DrawTextEx(font, svcSnapshot[i].name,
+      DrawTextEx(font, opsd::kProbeLabels[i],
                  {(float)rect.x + 4, (float)rect.y + 15}, 20, 1, BLACK);
-      DrawTextEx(font, svcSnapshot[i].status,
+      DrawTextEx(font,
+                 probe_stalled ? "ERR" : opsd::to_string(svcStatus[i]).data(),
                  {(float)rect.x + (float)rectWidth - 55, (float)rect.y + 10},
                  30, 1, statusText);
     }
 
-    float y = 50;
-    auto gen = DisplayBufferLines(lineBuffer);
-    while (gen.next()) {
-      GuiLabel({rectWidth + rectStartX + 20.0f, y, screenWidth * 1.0f, 30},
-               gen.value().c_str());
-      y += 35;
-    }
     DrawFPS(screenWidth - 90, 10);
     EndDrawing();
   }
 
-  running = false;
-  tailThread.join();
-
+  SPDLOG_INFO("devsecops exiting");
   CloseWindow();
   return 0;
 }
