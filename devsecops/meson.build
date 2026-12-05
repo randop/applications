@@ -55,6 +55,17 @@ libsystemd_dep = dependency('libsystemd')
 
 liburing_dep = dependency('liburing')
 
+boost_dep = dependency(
+    'boost',
+    required: true,
+    version: '>=1.92.0',
+    static: true,
+    modules: ['filesystem', 'container', 'context'],
+)
+
+# Configuration files
+config_sources = files('src/config.cpp')
+
 # Configuration
 conf = configuration_data()
 conf.set('PROJECT_NAME', meson.project_name())
@@ -68,6 +79,17 @@ else
   conf.set('SPDLOG_DEFAULT_LEVEL', 'spdlog::level::trace')
 endif
 
+conf.set('DEVSECOPS_WINDOW_WIDTH', '800')
+conf.set('DEVSECOPS_WINDOW_HEIGHT', '600')
+conf.set('DEVSECOPS_FULLSCREEN', 'false')
+conf.set('DEVSECOPS_HIGH_DPI', 'true')
+conf.set('DEVSECOPS_VSYNC', 'true')
+conf.set('DEVSECOPS_MSAA_SAMPLES', '4')
+conf.set('DEVSECOPS_PROBE_STALE_TIMEOUT', '10')
+conf.set('DEVSECOPS_LOG_FONT_SIZE', '16.0f')
+conf.set('DEVSECOPS_LOG_LINE_HEIGHT', '22.0f')
+conf.set('DEVSECOPS_MAX_LOG_LINES', '50')
+
 config_h = configure_file(
     input: 'config.h.in',
     output: 'config.h',
@@ -79,18 +101,23 @@ sources = files(
     'src/main.cpp',
     'src/sysmon.cpp',
     'src/opsd_client.cpp'
-)
+) + config_sources
 
 opsd_sources = files(
-    'src/opsd_main.cpp',
+    'src/opsd.cpp',
     'src/opsd_service.cpp',
-    'src/journal_reader.cpp'
-)
+    'src/journal_reader.cpp',
+    'src/dmesg_reader.cpp'
+) + config_sources
+
+# Configuration source file
+config_sources = files('src/config.cpp')
 
 # Executable
 executable('devsecops',
     sources,
     dependencies: [
+      boost_dep,
       raylib_dep,
       x11_dep,
       gl_dep,
@@ -116,6 +143,7 @@ executable('devsecops',
 executable('opsd',
     opsd_sources,
     dependencies: [
+      boost_dep,
       libsystemd_dep,
       spdlog_dep,
       liburing_dep,
@@ -128,4 +156,15 @@ executable('opsd',
       '-Wall',
       '-Wextra',
     ]
+)
+
+# Install configuration files (as examples)
+install_data(
+  'etc/devsecops.conf.example',
+  install_dir: get_option('sysconfdir')
+)
+
+install_data(
+  'etc/opsd.conf.example',
+  install_dir: get_option('sysconfdir')
 )

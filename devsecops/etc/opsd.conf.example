@@ -1,0 +1,28 @@
+[opsd]
+; Probe interval in seconds (default: 3)
+interval_seconds = 3
+
+; ICMP timeout in milliseconds (default: 3000)
+icmp_timeout_ms = 3000
+
+; Ping target IP (default: 1.1.1.1)
+ping_target = 1.1.1.1
+
+; Uplink/WAN interface (default: enxe0)
+uplink_interface = enxe0
+
+; Bond interface (default: bond0)
+bond_interface = bond0
+
+; UFW config file path (default: /etc/ufw/ufw.conf)
+ufw_config = /etc/ufw/ufw.conf
+
+; Run once and exit (default: false)
+once = false
+
+; Journal capacity settings
+; Number of lines retained for a newly connected dashboard (default: 25)
+journal_recent_capacity = 25
+
+; Maximum number of not-yet-broadcast lines buffered in memory (default: 512)
+journal_pending_capacity = 512

@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include "config.hpp"
+
 #include "raylib.h"
 #define RAYGUI_IMPLEMENTATION
 #include "raygui.h"
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <string>
 
 using namespace std;
@@ -42,12 +45,36 @@ int main() {
   spdlog::set_level(SPDLOG_DEFAULT_LEVEL);
   spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] [gui] %v");
   SPDLOG_INFO("devsecops {} starting", PROJECT_VERSION);
+  // Load configuration from config file
+  config::DevSecOpsConfig sec_config =
+      config::load_devsecops_config("/etc/devsecops.conf");
 
   using namespace std::chrono_literals;
 
-  SetConfigFlags(FLAG_WINDOW_UNDECORATED | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT |
-                 FLAG_WINDOW_HIGHDPI);
-  InitWindow(800, 600, PROJECT_DESCRIPTION);
+  // Apply config values
+  int window_width = sec_config.window_width;
+  int window_height = sec_config.window_height;
+  bool fullscreen = sec_config.fullscreen;
+  bool high_dpi = sec_config.high_dpi;
+  auto probe_stale_timeout =
+      std::chrono::seconds{sec_config.probe_stale_timeout_seconds};
+
+  // Configure MSAA and VSync
+  uint32_t config_flags =
+      FLAG_WINDOW_UNDECORATED | (high_dpi ? FLAG_WINDOW_HIGHDPI : 0);
+  if (sec_config.vsync) {
+    config_flags |= FLAG_VSYNC_HINT;
+  }
+  if (sec_config.msaa_samples >= 4) {
+    config_flags |= FLAG_MSAA_4X_HINT;
+  }
+
+  SetConfigFlags(config_flags);
+
+  InitWindow(window_width, window_height, PROJECT_DESCRIPTION);
+  if (fullscreen) {
+    ToggleFullscreen();
+  }
   SetTargetFPS(30);
 
   constexpr int kFontBaseSize = 96;
@@ -56,19 +83,42 @@ int main() {
   for (int i = 0; i < kFontGlyphCount; i++) {
     codepoints[i] = 32 + i;
   }
-  Font font = LoadFontFromMemory(".ttf", HACK_REGULAR_TTF,
-                                 static_cast<int>(HACK_REGULAR_TTF_SIZE),
-                                 kFontBaseSize, codepoints, kFontGlyphCount);
-  SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
-  GenTextureMipmaps(&font.texture);
-  SetTextureFilter(font.texture, TEXTURE_FILTER_TRILINEAR);
+
+  // Protect this against monitor detection failures:
+  const int monitorCount = GetMonitorCount();
+  int current_monitor = 0;
+  if (monitorCount > 0) {
+    current_monitor = std::clamp(GetCurrentMonitor(), 0, monitorCount - 1);
+  }
+
+  int screenWidth =
+      monitorCount > 0 ? GetMonitorWidth(current_monitor) : GetScreenWidth();
+  int screenHeight =
+      monitorCount > 0 ? GetMonitorHeight(current_monitor) : GetScreenHeight();
+
+  if (screenWidth <= 0 || screenHeight <= 0) {
+    SPDLOG_ERROR("Invalid monitor dimensions: {}x{}", screenWidth,
+                 screenHeight);
+    CloseWindow();
+    return 1;
+  }
 
   Vector2 dpiScale = GetWindowScaleDPI();
   float uiScale = dpiScale.x;
 
-  const int current_monitor = GetCurrentMonitor();
-  const int screenWidth = static_cast<int>(GetMonitorWidth(current_monitor));
-  const int screenHeight = static_cast<int>(GetMonitorHeight(current_monitor));
+  Font font = LoadFontFromMemory(".ttf", HACK_REGULAR_TTF,
+                                 static_cast<int>(HACK_REGULAR_TTF_SIZE),
+                                 kFontBaseSize, codepoints, kFontGlyphCount);
+
+  if (!IsFontValid(font) || font.texture.id == 0) {
+    SPDLOG_ERROR("Custom font initialization failed");
+    CloseWindow();
+    return 1;
+  }
+
+  SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
+  GenTextureMipmaps(&font.texture);
+  SetTextureFilter(font.texture, TEXTURE_FILTER_TRILINEAR);
 
   string header = format("{} v{} {}x{} |", PROJECT_DESCRIPTION, PROJECT_VERSION,
                          screenWidth, screenHeight);
@@ -79,20 +129,24 @@ int main() {
   SPDLOG_DEBUG("display {}x{} dpi_scale={:.2f}", screenWidth, screenHeight,
                uiScale);
 
-  opsd::Client svcClient;
+  opsd::Client svcClient(sec_config.log_history);
   SPDLOG_DEBUG("probe client created (connected={})", svcClient.connected());
 
-  // How long the GUI waits for a new status frame before showing ERR.
-  // Adjust this variable to change the stall timeout.
-  constexpr auto probe_stale_timeout = std::chrono::seconds{10};
+  int rect_width = sec_config.rect_width;
+  int rect_height = sec_config.rect_height;
+  int rect_spacing = sec_config.rect_spacing;
+  int rect_start_x = sec_config.rect_start_x;
+  int rect_start_y = sec_config.rect_start_y;
+  int log_start_x = sec_config.log_start_x;
+  if (log_start_x <= 0) {
+    log_start_x = rect_width + rect_start_x + 20;
+  }
+  float log_start_y = sec_config.log_start_y;
 
-  constexpr int rectWidth = 200;
-  constexpr int rectHeight = 50;
-  constexpr int rectSpacing = 15;
-  constexpr int rectStartX = 10;
-  constexpr int rectStartY = 70;
-  constexpr int logStartX = rectWidth + rectStartX + 20;
-  constexpr float logStartY = 50.0f;
+  // Shift content up when header is hidden to reclaim the space
+  float header_height =
+      sec_config.show_header ? 0.0f : (sec_config.header_font_size + 10.0f);
+  int adjusted_rect_start_y = rect_start_y - static_cast<int>(header_height);
 
   sysmon::BackgroundMonitor bg{3000ms};
 
@@ -111,10 +165,34 @@ int main() {
   bool probe_stalled = false;
   opsd::Client::LogSnapshot log_snapshot;
 
+  // Static log pane: always render only the most recent lines. Older entries
+  // fall off the top, so no scrolling or viewport clipping is needed.
+  const float log_font_size = sec_config.log_font_size * uiScale;
+  const float log_line_height = sec_config.log_line_height * uiScale;
+  // Size the pane to the screen. The header occupies the first rows of the
+  // content area; hiding it reclaims those rows for log output.
+  const float log_top_margin =
+      static_cast<float>(sec_config.log_panel_margin_top);
+  const float log_text_start_y =
+      sec_config.show_header ? log_start_y : log_top_margin;
+  const float log_text_bottom =
+      static_cast<float>(screenHeight - sec_config.log_panel_margin_bottom);
+  const int rows_that_fit =
+      std::max(1, static_cast<int>((log_text_bottom - log_top_margin) /
+                                   log_line_height));
+  const int header_rows =
+      sec_config.show_header
+          ? std::max(
+                1, static_cast<int>(std::ceil(
+                       (log_text_start_y - log_top_margin) / log_line_height)))
+          : 0;
+  const std::size_t max_log_lines =
+      static_cast<std::size_t>(std::max(1, rows_that_fit - header_rows));
+
   while (!WindowShouldClose()) {
     svcClient.update();
     const auto svcStatus = svcClient.latest();
-    svcClient.log_snapshot(log_snapshot);
+    svcClient.log_snapshot(log_snapshot, max_log_lines);
     const auto now = std::chrono::steady_clock::now();
 
     const bool now_connected = svcClient.connected();
@@ -161,9 +239,10 @@ int main() {
           hw_mon.mem_percent);
     }
 
-    const bool high_cpu = hw_mon.cpu_percent >= 50.0;
-    const bool high_temp = hw_mon.temp_celsius && *hw_mon.temp_celsius >= 50.0;
-    const bool high_mem = hw_mon.mem_percent >= 50.0;
+    const bool high_cpu = hw_mon.cpu_percent >= sec_config.hw_cpu_threshold;
+    const bool high_temp = hw_mon.temp_celsius &&
+                           *hw_mon.temp_celsius >= sec_config.hw_temp_threshold;
+    const bool high_mem = hw_mon.mem_percent >= sec_config.hw_mem_threshold;
 
     if (high_cpu || high_temp || high_mem) {
       hwColor = RED;
@@ -174,12 +253,16 @@ int main() {
     BeginDrawing();
     ClearBackground(RAYWHITE);
 
-    DrawTextEx(font, hw_mon_value.c_str(), {5.0f, 10.0f}, 27, 1, hwColor);
+    if (sec_config.show_header) {
+      DrawTextEx(font, hw_mon_value.c_str(), {5.0f, 10.0f},
+                 sec_config.header_font_size, 1, hwColor);
+    }
 
     for (size_t i = 0; i < opsd::kProbeCount; ++i) {
-      Rectangle rect = {(float)rectStartX,
-                        (float)rectStartY + i * (rectHeight + rectSpacing),
-                        (float)rectWidth, (float)rectHeight};
+      Rectangle rect = {(float)rect_start_x,
+                        (float)adjusted_rect_start_y +
+                            i * (rect_height + rect_spacing),
+                        (float)rect_width, (float)rect_height};
 
       Color statusBg = GREEN;
       Color statusText = WHITE;
@@ -192,44 +275,36 @@ int main() {
       DrawRectangleRec(rect, statusBg);
       DrawRectangleLinesEx(rect, 2, BLACK);
       DrawTextEx(font, opsd::kProbeLabels[i],
-                 {(float)rect.x + 4, (float)rect.y + 15}, 20, 1, BLACK);
+                 {(float)rect.x + 4, (float)rect.y + 15},
+                 sec_config.probe_label_font_size, 1, BLACK);
       DrawTextEx(font,
                  probe_stalled ? "ERR" : opsd::to_string(svcStatus[i]).data(),
-                 {(float)rect.x + (float)rectWidth - 55, (float)rect.y + 10},
-                 30, 1, statusText);
+                 {(float)rect.x + (float)rect_width - 55, (float)rect.y + 10},
+                 sec_config.probe_status_font_size, 1, statusText);
     }
 
-    const float log_font_size = 16.0f * uiScale;
-    const float log_line_height = 22.0f * uiScale;
-    const float log_panel_height =
-        static_cast<float>(screenHeight - 15 - static_cast<int>(logStartY));
+    DrawLine(log_start_x - 10, 45, log_start_x - 10,
+             screenHeight - sec_config.log_panel_margin_bottom, LIGHTGRAY);
 
-    const int max_log_lines =
-        std::max(1, static_cast<int>(log_panel_height / log_line_height));
-
-    DrawLine(logStartX - 10, 45, logStartX - 10, screenHeight - 15, LIGHTGRAY);
-
-    // Keep the journal pane within the live window bounds, with a 15px bottom
-    // margin. The extra 5px above the text preserves the original top padding.
-    BeginScissorMode(logStartX, static_cast<int>(logStartY) - 5,
-                     screenWidth - logStartX - 10,
-                     static_cast<int>(log_panel_height));
     if (log_snapshot.count == 0) {
       DrawTextEx(font, "(waiting for journal entries)",
-                 {(float)logStartX, logStartY}, log_font_size, 1, GRAY);
+                 {(float)log_start_x, log_text_start_y}, log_font_size, 1,
+                 GRAY);
     } else {
-      const std::size_t visible =
-          std::min(log_snapshot.count, static_cast<std::size_t>(max_log_lines));
+      // Render the newest lines only; older entries fall off the top.
+      const std::size_t visible = std::min(log_snapshot.count, max_log_lines);
       const std::size_t first = log_snapshot.count - visible;
       for (std::size_t line = 0; line < visible; ++line) {
-        DrawTextEx(font, log_snapshot.lines[first + line].text.data(),
-                   {(float)logStartX, logStartY + line * log_line_height},
-                   log_font_size, 1, BLACK);
+        DrawTextEx(
+            font, log_snapshot.lines[first + line].text.data(),
+            {(float)log_start_x, log_text_start_y + line * log_line_height},
+            log_font_size, 1, BLACK);
       }
     }
-    EndScissorMode();
 
-    DrawFPS(screenWidth - 90, 10);
+    if (sec_config.show_header) {
+      DrawFPS(screenWidth - 90, 10);
+    }
     EndDrawing();
   }
 

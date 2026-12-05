@@ -19,7 +19,7 @@ namespace opsd {
 /// read, clean up, or expose to the kiosk user.
 inline constexpr std::string_view kProbeSocketName{"opsd"};
 
-/// Maximum journal line length carried by one LogPayload, including the
+/// Maximum log line length carried by one LogPayload, including the
 /// terminating NUL byte.
 inline constexpr std::size_t kLogLineCapacity = 240;
 
@@ -31,6 +31,16 @@ enum class MessageType : std::uint32_t {
   Log = 2,
 };
 
+/// Log readers maintain independent sequence spaces. The source is carried
+/// over IPC so consumers can reject duplicates without comparing unrelated
+/// journal and kernel records.
+enum class LogSource : std::uint32_t {
+  Journal = 0,
+  Dmesg = 1,
+};
+inline constexpr std::size_t kLogSourceCount =
+    static_cast<std::size_t>(LogSource::Dmesg) + 1;
+
 struct MessageHeader {
   MessageType type{MessageType::Status};
   std::uint32_t length{0};
@@ -38,8 +48,14 @@ struct MessageHeader {
 
 struct LogPayload {
   std::uint64_t sequence{0};
+  LogSource source{LogSource::Journal};
+  std::uint32_t reserved{0}; // Keep the wire payload size 8-byte aligned.
   std::array<char, kLogLineCapacity> text{};
 };
+
+static_assert(sizeof(LogPayload) == sizeof(std::uint64_t) +
+                                        2 * sizeof(std::uint32_t) +
+                                        kLogLineCapacity);
 
 inline constexpr std::size_t kMaxMessagePayload = sizeof(ProbeStatus) >
                                                           sizeof(LogPayload)

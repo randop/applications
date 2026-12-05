@@ -47,7 +47,8 @@ namespace {
 
 } // namespace
 
-Client::Client() {
+Client::Client(std::size_t log_history)
+    : log_history_(log_history), log_lines_(log_history) {
   SPDLOG_DEBUG("creating opsd client");
   const int result = io_uring_queue_init(16, &ring_, 0);
   if (result < 0) {
@@ -92,37 +93,54 @@ void Client::publish(const ProbeStatus &status) noexcept {
   seq_.store(s + 2, std::memory_order_release); // even = done
 }
 
-void Client::log_snapshot(LogSnapshot &snapshot) const {
+void Client::log_snapshot(LogSnapshot &snapshot, std::size_t max_lines) const {
   std::lock_guard<std::mutex> lock(log_mutex_);
-  snapshot.count = log_count_;
+
+  const std::size_t total = log_count_;
+  const std::size_t copy_count =
+      max_lines == 0 ? total : std::min(total, max_lines);
   const std::size_t start =
-      (log_head_ + kLogHistory - log_count_) % kLogHistory;
-  for (std::size_t index = 0; index < log_count_; ++index) {
-    snapshot.lines[index] = log_lines_[(start + index) % kLogHistory];
+      (log_head_ + log_history_ - copy_count) % log_history_;
+
+  snapshot.count = copy_count;
+  snapshot.lines.resize(copy_count);
+  for (std::size_t index = 0; index < copy_count; ++index) {
+    snapshot.lines[index] = log_lines_[(start + index) % log_history_];
   }
 }
 
 void Client::publish_log(const LogPayload &log) noexcept {
   std::lock_guard<std::mutex> lock(log_mutex_);
 
-  if (log_count_ != 0 && log.sequence <= last_log_sequence_) {
-    return; // Duplicate or out-of-order line.
+  const auto source = static_cast<std::size_t>(log.source);
+  if (source >= last_log_sequences_.size()) {
+    SPDLOG_WARN("ignoring log line with unknown source {}",
+                static_cast<std::uint32_t>(log.source));
+    return;
+  }
+  if (have_log_sequences_[source] &&
+      log.sequence <= last_log_sequences_[source]) {
+    return; // Duplicate or out-of-order line from this source.
   }
 
   log_lines_[log_head_].text = log.text;
   log_lines_[log_head_].text[kLogLineCapacity - 1] = '\0';
-  log_head_ = (log_head_ + 1) % kLogHistory;
-  if (log_count_ < kLogHistory) {
+  log_head_ = (log_head_ + 1) % log_history_;
+  if (log_count_ < log_history_) {
     ++log_count_;
   }
-  last_log_sequence_ = log.sequence;
+  last_log_sequences_[source] = log.sequence;
+  have_log_sequences_[source] = true;
+  log_generation_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Client::reset_logs() noexcept {
   std::lock_guard<std::mutex> lock(log_mutex_);
   log_head_ = 0;
   log_count_ = 0;
-  last_log_sequence_ = 0;
+  last_log_sequences_.fill(0);
+  have_log_sequences_.fill(false);
+  log_generation_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Client::handle_message(const Message &message, ssize_t received) {
@@ -161,7 +179,8 @@ void Client::handle_message(const Message &message, ssize_t received) {
     LogPayload log;
     std::memcpy(&log, message.payload.data(), sizeof(log));
     log.text[kLogLineCapacity - 1] = '\0';
-    SPDLOG_DEBUG("received journal line seq={} {}", log.sequence,
+    SPDLOG_DEBUG("received log line source={} seq={} {}",
+                 static_cast<std::uint32_t>(log.source), log.sequence,
                  log.text.data());
     publish_log(log);
     break;

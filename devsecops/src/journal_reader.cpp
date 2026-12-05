@@ -2,6 +2,9 @@
 
 #include "journal_reader.hpp"
 
+#include "log_reader_helpers.hpp"
+
+#include <liburing.h>
 #include <spdlog/spdlog.h>
 #include <systemd/sd-journal.h>
 
@@ -9,200 +12,25 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
-#include <ctime>
-#include <string>
-#include <system_error>
 #include <utility>
 
-#include <fcntl.h>
 #include <poll.h>
-#include <signal.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 namespace opsd {
-namespace {
 
-[[maybe_unused, nodiscard]] std::string errno_text(int error) {
-  return std::error_code{error, std::generic_category()}.message();
-}
-
-/// Read a journal field, stripping the "FIELD=" prefix.  Returns an empty
-/// string when the field is absent or unreadable.
-[[nodiscard]] std::string field_value(sd_journal *journal, const char *field) {
-  const void *raw = nullptr;
-  std::size_t length = 0;
-  if (sd_journal_get_data(journal, field, &raw, &length) < 0) {
-    return {};
-  }
-
-  const std::size_t field_length = std::strlen(field);
-  if (length <= field_length ||
-      static_cast<const char *>(raw)[field_length] != '=') {
-    return {};
-  }
-
-  return std::string(static_cast<const char *>(raw) + field_length + 1,
-                     length - field_length - 1);
-}
-
-/// Replace control characters so one journal entry stays on one GUI row.
-void sanitize(std::string &text) {
-  for (char &value : text) {
-    const auto byte = static_cast<unsigned char>(value);
-    if (byte < 0x20 || byte == 0x7f) {
-      value = ' ';
-    }
-  }
-}
-
-// Put the read cursor on the newest existing entry so that sd_journal_next()
-// returns only entries appended from now on.
-//
-// sd_journal_seek_tail() alone is not enough: it merely records a pending
-// seek, and until sd_journal_previous()/sd_journal_next() resolves it the
-// journal has no concrete position.  In that state sd_journal_wait() keeps
-// reporting SD_JOURNAL_APPEND but sd_journal_next() never returns the new
-// entries, so the follower silently stalls.  Stepping back once pins the
-// cursor on the current last entry.
-//
-// @return false when the journal could not be read and must be reopened.
-[[nodiscard]] bool anchor_at_tail(sd_journal *journal) {
-  sd_journal_seek_tail(journal);
-
-  const int moved = sd_journal_previous(journal);
-  if (moved < 0) {
-    SPDLOG_DEBUG("cannot anchor at journal tail: {}", errno_text(-moved));
-    return false;
-  }
-  if (moved == 0) {
-    // Empty journal: there is no entry to anchor on.  Follow from the head
-    // instead, so the first entry ever written is delivered, not skipped.
-    sd_journal_seek_head(journal);
-  }
-  return true;
-}
-
-[[nodiscard]] bool make_record(sd_journal *journal, LogPayload &record) {
-  std::string message = field_value(journal, "MESSAGE");
-  if (message.empty()) {
-    return false;
-  }
-
-  std::uint64_t realtime_usec = 0;
-  if (sd_journal_get_realtime_usec(journal, &realtime_usec) < 0 ||
-      realtime_usec == 0) {
-    realtime_usec = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count());
-  }
-
-  const auto seconds = static_cast<std::time_t>(realtime_usec / 1000000ULL);
-  struct tm local_time{};
-  localtime_r(&seconds, &local_time);
-  char timestamp[32] = {};
-  std::strftime(timestamp, sizeof(timestamp), "%b %d %H:%M:%S", &local_time);
-
-  std::string identifier = field_value(journal, "SYSLOG_IDENTIFIER");
-  if (identifier.empty()) {
-    identifier = field_value(journal, "_COMM");
-  }
-  if (identifier.empty()) {
-    identifier = "journal";
-  }
-
-  const std::string pid = field_value(journal, "_PID");
-
-  sanitize(identifier);
-  sanitize(message);
-
-  std::string line;
-  line.reserve(kLogLineCapacity + 32);
-  line += timestamp;
-  line += ' ';
-  line += identifier;
-  if (!pid.empty()) {
-    line += '[';
-    line += pid;
-    line += ']';
-  }
-  line += ": ";
-  line += message;
-
-  if (line.size() >= kLogLineCapacity) {
-    line.resize(kLogLineCapacity - 4);
-    line += "...";
-  }
-
-  std::memcpy(record.text.data(), line.data(), line.size());
-  record.text[line.size()] = '\0';
-  return true;
-}
-
-void sleep_while_running(const std::atomic<bool> &running,
-                         std::chrono::milliseconds total) {
-  const auto deadline = std::chrono::steady_clock::now() + total;
-  while (running.load(std::memory_order_relaxed)) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      return;
-    }
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-            .count();
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds{remaining < 100 ? remaining : 100});
-  }
-}
-
-/// Extract the message part from a dmesg line and format it for the dashboard.
-/// Input: "[12345.678901] message" or "[Thu Dec  3 14:00:00 2026] message"
-/// Output: "Jan 01 00:00:00 kernel: message"
-[[nodiscard]] bool make_dmesg_record(const std::string &raw_line,
-                                     LogPayload &record) {
-  const auto close = raw_line.find(']');
-  if (close == std::string::npos) {
-    return false;
-  }
-  std::string message = raw_line.substr(close + 1);
-  std::size_t start = message.find_first_not_of(" \t");
-  if (start == std::string::npos) {
-    return false;
-  }
-  message = message.substr(start);
-  if (message.empty()) {
-    return false;
-  }
-
-  const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
-  const auto seconds = static_cast<std::time_t>(now_us / 1000000ULL);
-  struct tm local_time{};
-  localtime_r(&seconds, &local_time);
-  char timestamp[32] = {};
-  std::strftime(timestamp, sizeof(timestamp), "%b %d %H:%M:%S", &local_time);
-
-  std::string line;
-  line.reserve(kLogLineCapacity + 16);
-  line += timestamp;
-  line += " kernel: ";
-  line += message;
-
-  if (line.size() >= kLogLineCapacity) {
-    line.resize(kLogLineCapacity - 4);
-    line += "...";
-  }
-
-  std::memcpy(record.text.data(), line.data(), line.size());
-  record.text[line.size()] = '\0';
-  return true;
-}
-
-} // namespace
+// ===========================================================================
+// JournalReader
+// ===========================================================================
 
 JournalReader::~JournalReader() { stop(); }
+
+JournalReader::JournalReader(std::size_t recent_capacity,
+                             std::size_t pending_capacity)
+    : recent_capacity_{std::max<std::size_t>(1, recent_capacity)},
+      pending_capacity_{std::max<std::size_t>(1, pending_capacity)},
+      recent_{recent_capacity_}, recent_head_{0}, recent_count_{0},
+      pending_{pending_capacity_} {}
 
 void JournalReader::start() {
   if (running_.exchange(true, std::memory_order_relaxed)) {
@@ -210,8 +38,6 @@ void JournalReader::start() {
   }
   SPDLOG_DEBUG("starting journal reader");
   thread_ = std::thread(&JournalReader::run, this);
-  dmesg_running_.store(true, std::memory_order_relaxed);
-  dmesg_thread_ = std::thread(&JournalReader::run_dmesg, this);
 }
 
 void JournalReader::stop() {
@@ -221,23 +47,6 @@ void JournalReader::stop() {
   if (thread_.joinable()) {
     thread_.join();
   }
-  dmesg_running_.store(false, std::memory_order_relaxed);
-  if (dmesg_thread_.joinable()) {
-    dmesg_thread_.join();
-  }
-}
-
-std::vector<LogPayload> JournalReader::take_pending(std::size_t max_records) {
-  std::vector<LogPayload> records;
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  const std::size_t count = std::min(max_records, pending_.size());
-  records.reserve(count);
-  for (std::size_t index = 0; index < count; ++index) {
-    records.push_back(std::move(pending_.front()));
-    pending_.pop_front();
-  }
-  return records;
 }
 
 JournalReader::Backlog JournalReader::backlog(std::size_t max_records) const {
@@ -247,36 +56,43 @@ JournalReader::Backlog JournalReader::backlog(std::size_t max_records) const {
   result.cutoff = next_sequence_;
 
   const std::size_t count =
-      std::min({max_records, recent_count_, kRecentCapacity});
+      std::min({max_records, recent_count_, recent_capacity_});
   result.lines.reserve(count);
   const std::size_t start =
-      (recent_head_ + kRecentCapacity - count) % kRecentCapacity;
+      (recent_head_ + recent_capacity_ - count) % recent_capacity_;
   for (std::size_t index = 0; index < count; ++index) {
-    result.lines.push_back(recent_[(start + index) % kRecentCapacity]);
+    result.lines.push_back(recent_[(start + index) % recent_capacity_]);
   }
   return result;
 }
 
 void JournalReader::seed(const std::vector<LogPayload> &records) {
+  // Also hand seeded records to clients that connect before initialization
+  // completes. Clients connecting afterward receive the history snapshot and
+  // the source-specific cutoff suppresses these queued copies.
   for (const auto &record : records) {
-    push(record, false);
+    push(record, true);
   }
 }
 
 void JournalReader::push(LogPayload record, bool pending) {
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  record.sequence = next_sequence_++;
-  recent_[recent_head_] = record;
-  recent_head_ = (recent_head_ + 1) % kRecentCapacity;
-  if (recent_count_ < kRecentCapacity) {
-    ++recent_count_;
+  record.source = LogSource::Journal;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    record.sequence = next_sequence_++;
+    recent_[recent_head_] = record;
+    recent_head_ = (recent_head_ + 1) % recent_capacity_;
+    if (recent_count_ < recent_capacity_) {
+      ++recent_count_;
+    }
   }
 
-  if (pending) {
-    pending_.push_back(std::move(record));
-    while (pending_.size() > kPendingCapacity) {
-      pending_.pop_front();
+  if (pending && !pending_.try_push(record)) {
+    const auto dropped = pending_.dropped();
+    if ((dropped & (dropped - 1)) == 0) {
+      SPDLOG_WARN(
+          "journal pending queue full; dropped newest record (total={})",
+          dropped);
     }
   }
 }
@@ -297,9 +113,9 @@ void JournalReader::run() {
 
     if (!seeded) {
       std::vector<LogPayload> recent;
-      recent.reserve(kRecentCapacity);
+      recent.reserve(recent_capacity_);
       sd_journal_seek_tail(journal);
-      for (std::size_t index = 0; index < kRecentCapacity; ++index) {
+      for (std::size_t index = 0; index < recent_capacity_; ++index) {
         const int moved = sd_journal_previous(journal);
         if (moved <= 0) {
           break;
@@ -315,29 +131,32 @@ void JournalReader::run() {
       SPDLOG_DEBUG("seeded {} recent journal line(s)", recent.size());
     }
 
-    // The seeding pass above leaves the cursor on the oldest backlog line, so
-    // re-anchor on the newest entry before following.
+    // The seeding pass leaves the cursor on an old backlog line. Re-anchor at
+    // the newest entry before following so backlog entries are not replayed.
     bool reopen = !anchor_at_tail(journal);
-    while (!reopen && running_.load(std::memory_order_relaxed)) {
-      const int waited = sd_journal_wait(journal, 500000);
-      if (!running_.load(std::memory_order_relaxed)) {
-        break;
-      }
-      if (waited == -EINTR) {
-        continue;
-      }
-      if (waited == 0) {
-        continue; // timeout, no new data yet
-      }
-      if (waited == -ETIMEDOUT) {
-        continue;
-      }
-      if (waited < 0) {
-        SPDLOG_DEBUG("journal wait failed: {}; reopening", errno_text(-waited));
-        reopen = true;
-        break;
-      }
+    struct io_uring ring{};
+    bool ring_ready = false;
 
+    if (!reopen) {
+      const int ring_result = io_uring_queue_init(8, &ring, 0);
+      if (ring_result < 0) {
+        SPDLOG_ERROR("journal io_uring initialization failed: {}",
+                     errno_text(-ring_result));
+        reopen = true;
+      } else {
+        ring_ready = true;
+        SPDLOG_DEBUG("journal io_uring ring initialized (depth 8)");
+      }
+    }
+
+    const int journal_fd = sd_journal_get_fd(journal);
+    if (!reopen && journal_fd < 0) {
+      SPDLOG_DEBUG("cannot get journal poll fd: {}; reopening",
+                   errno_text(-journal_fd));
+      reopen = true;
+    }
+
+    auto drain_entries = [&]() -> bool {
       int next = 0;
       while ((next = sd_journal_next(journal)) > 0) {
         LogPayload record;
@@ -347,90 +166,111 @@ void JournalReader::run() {
       }
       if (next < 0) {
         SPDLOG_DEBUG("journal read failed: {}; reopening", errno_text(-next));
+        return false;
+      }
+      return true;
+    };
+
+    bool poll_pending = false;
+    while (!reopen && running_.load(std::memory_order_relaxed)) {
+      if (!poll_pending) {
+        const int events = sd_journal_get_events(journal);
+        if (events < 0) {
+          SPDLOG_DEBUG("cannot get journal poll events: {}; reopening",
+                       errno_text(-events));
+          reopen = true;
+          break;
+        }
+
+        auto *sqe = io_uring_get_sqe(&ring);
+        if (sqe == nullptr) {
+          SPDLOG_ERROR("journal io_uring submission queue is full");
+          reopen = true;
+          break;
+        }
+        io_uring_prep_poll_add(sqe, journal_fd, static_cast<unsigned>(events));
+        io_uring_sqe_set_data64(sqe, 1);
+        const int submitted = io_uring_submit(&ring);
+        if (submitted < 0) {
+          SPDLOG_DEBUG("journal poll submission failed: {}; reopening",
+                       errno_text(-submitted));
+          reopen = true;
+          break;
+        }
+        poll_pending = true;
+      }
+
+      struct io_uring_cqe *cqe = nullptr;
+      struct __kernel_timespec timeout{};
+      timeout.tv_sec = 0;
+      timeout.tv_nsec = 250000000L;
+      const int waited = io_uring_wait_cqe_timeout(&ring, &cqe, &timeout);
+
+      if (waited == -ETIME) {
+        // sd-journal also exposes a time-based invalidation deadline. Calling
+        // process on this bounded timeout handles it without blocking log IO.
+        if (!running_.load(std::memory_order_relaxed)) {
+          break;
+        }
+        const int processed = sd_journal_process(journal);
+        if (processed < 0) {
+          SPDLOG_DEBUG("journal process failed: {}; reopening",
+                       errno_text(-processed));
+          reopen = true;
+          break;
+        }
+        if (processed > 0 && !drain_entries()) {
+          reopen = true;
+        }
+        continue; // The one-shot poll request remains in flight.
+      }
+      if (waited == -EINTR) {
+        continue;
+      }
+      if (waited < 0) {
+        SPDLOG_DEBUG("journal io_uring wait failed: {}; reopening",
+                     errno_text(-waited));
         reopen = true;
         break;
       }
+
+      const int poll_result = cqe->res;
+      io_uring_cqe_seen(&ring, cqe);
+      poll_pending = false;
+      if (poll_result < 0) {
+        if (poll_result != -ECANCELED) {
+          SPDLOG_DEBUG("journal poll failed: {}; reopening",
+                       errno_text(-poll_result));
+          reopen = true;
+        }
+        break;
+      }
+
+      const int processed = sd_journal_process(journal);
+      if (processed < 0) {
+        SPDLOG_DEBUG("journal process failed: {}; reopening",
+                     errno_text(-processed));
+        reopen = true;
+        break;
+      }
+      if (!drain_entries()) {
+        reopen = true;
+      }
     }
 
+    // queue_exit cancels the outstanding one-shot poll when shutdown was
+    // requested while the journal descriptor was idle.
+    if (ring_ready) {
+      io_uring_queue_exit(&ring);
+    }
     sd_journal_close(journal);
+
     if (running_.load(std::memory_order_relaxed) && reopen) {
       sleep_while_running(running_, std::chrono::seconds(1));
     }
   }
 
   SPDLOG_DEBUG("journal reader stopped");
-}
-
-void JournalReader::run_dmesg() {
-  int pipefd[2];
-  if (pipe2(pipefd, O_CLOEXEC) < 0) {
-    SPDLOG_DEBUG("cannot create dmesg pipe: {}", errno_text(errno));
-    return;
-  }
-
-  const pid_t pid = fork();
-  if (pid < 0) {
-    SPDLOG_DEBUG("cannot fork dmesg follower: {}", errno_text(errno));
-    close(pipefd[0]);
-    close(pipefd[1]);
-    return;
-  }
-
-  if (pid == 0) {
-    // Child: redirect stdout/stderr to pipe, exec dmesg -w
-    dup2(pipefd[1], STDOUT_FILENO);
-    dup2(pipefd[1], STDERR_FILENO);
-    close(pipefd[0]);
-    close(pipefd[1]);
-    execlp("dmesg", "dmesg", "-w", nullptr);
-    _exit(127);
-  }
-
-  // Parent
-  close(pipefd[1]);
-
-  std::string partial;
-  char buffer[1024];
-
-  while (dmesg_running_.load(std::memory_order_relaxed)) {
-    struct pollfd pfd = {pipefd[0], POLLIN, 0};
-    const int ret = poll(&pfd, 1, 500);
-    if (ret < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      break;
-    }
-    if (ret == 0) {
-      continue; // timeout
-    }
-
-    const ssize_t n = read(pipefd[0], buffer, sizeof(buffer));
-    if (n <= 0) {
-      break;
-    }
-
-    partial.append(buffer, n);
-
-    // Process complete lines
-    std::size_t newline;
-    while ((newline = partial.find('\n')) != std::string::npos) {
-      std::string raw_line = partial.substr(0, newline);
-      partial.erase(0, newline + 1);
-      if (raw_line.empty()) {
-        continue;
-      }
-      LogPayload record;
-      if (make_dmesg_record(raw_line, record)) {
-        push(std::move(record), true);
-      }
-    }
-  }
-
-  close(pipefd[0]);
-  kill(pid, SIGTERM);
-  int status = 0;
-  waitpid(pid, &status, 0);
 }
 
 } // namespace opsd

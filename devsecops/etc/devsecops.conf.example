@@ -1,0 +1,43 @@
+[devsecops]
+; Window settings
+window_width = 800
+window_height = 600
+fullscreen = false
+high_dpi = true
+vsync = true
+msaa_samples = 4
+
+; Probe settings
+probe_stale_timeout_seconds = 10
+
+; Log settings
+log_font_size = 16.0
+log_line_height = 22.0
+max_log_lines = 50
+log_history = 60
+
+; UI Layout - Probe rectangles
+rect_width = 200
+rect_height = 50
+rect_spacing = 15
+rect_start_x = 10
+rect_start_y = 70
+
+; UI Layout - Log panel
+log_start_x = 0  ; 0 = auto (rect_width + rect_start_x + 20)
+log_start_y = 50.0
+log_panel_margin_bottom = 15
+log_panel_margin_top = 5
+
+; UI Layout - Fonts
+header_font_size = 27
+probe_label_font_size = 20
+probe_status_font_size = 30
+
+; UI Thresholds (hardware warning colors)
+hw_cpu_threshold = 50
+hw_temp_threshold = 50
+hw_mem_threshold = 50
+
+; Header visibility
+show_header = true

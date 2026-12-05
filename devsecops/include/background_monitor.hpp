@@ -45,6 +45,9 @@ public:
   BackgroundMonitor(const BackgroundMonitor &) = delete;
   BackgroundMonitor &operator=(const BackgroundMonitor &) = delete;
 
+  BackgroundMonitor(BackgroundMonitor &&) = delete;
+  BackgroundMonitor &operator=(BackgroundMonitor &&) = delete;
+
   void stop() noexcept {
     if (running_.exchange(false)) {
       {

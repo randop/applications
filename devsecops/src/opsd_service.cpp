@@ -86,6 +86,9 @@ public:
   IcmpProbe(const IcmpProbe &) = delete;
   IcmpProbe &operator=(const IcmpProbe &) = delete;
 
+  IcmpProbe(IcmpProbe &&) = delete;
+  IcmpProbe &operator=(IcmpProbe &&) = delete;
+
   [[nodiscard]] bool ping(const std::string &target) {
     sockaddr_in address{};
     if (!resolve(target, address) || !ensure_socket()) {
@@ -277,6 +280,9 @@ public:
 
   NetlinkProbe(const NetlinkProbe &) = delete;
   NetlinkProbe &operator=(const NetlinkProbe &) = delete;
+
+  NetlinkProbe(NetlinkProbe &&) = delete;
+  NetlinkProbe &operator=(NetlinkProbe &&) = delete;
 
   /// IFLA_OPERSTATE of an interface, or nullopt when it cannot be queried.
   [[nodiscard]] std::optional<std::uint8_t> operstate(std::string_view name) {
@@ -477,6 +483,9 @@ public:
 
   SystemdProbe(const SystemdProbe &) = delete;
   SystemdProbe &operator=(const SystemdProbe &) = delete;
+
+  SystemdProbe(SystemdProbe &&) = delete;
+  SystemdProbe &operator=(SystemdProbe &&) = delete;
 
   void refresh() {
     for (int attempt = 0; attempt < 2; ++attempt) {
